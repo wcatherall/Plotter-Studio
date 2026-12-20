@@ -235,7 +235,44 @@ HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 :root{color-scheme:dark;--bg:#0d1522;--panel:#182436;--border:#304359;--text:#f2f7ff;--mute:#a2b7cd;--green:#7cdec0;--blue:#82aadd}*{box-sizing:border-box}body{background:var(--bg);color:var(--text);font:14px system-ui,Segoe UI,sans-serif;margin:0}header{padding:22px clamp(15px,3vw,38px);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;align-items:center}.tag{color:var(--green);font-size:11px;letter-spacing:2px;text-transform:uppercase;font-weight:bold}h1{font-size:27px;letter-spacing:-.8px;margin:3px 0}p{color:var(--mute);margin:5px 0}main{max-width:1600px;margin:auto;display:grid;grid-template-columns:minmax(270px,350px) minmax(0,1fr);gap:18px;padding:20px clamp(15px,3vw,38px)}section{min-width:0}.box{background:var(--panel);border:1px solid var(--border);border-radius:15px;padding:17px;margin-bottom:16px;box-shadow:0 8px 25px #0002}.title{font-size:15px;font-weight:750;margin-bottom:16px}.number{display:inline-grid;place-items:center;width:25px;height:25px;border-radius:8px;color:var(--green);background:#27463d;margin-right:7px;font-size:12px}label{display:block;font-size:12px;font-weight:650;margin:0 0 6px;color:#cfdef0}input[type=number],input[type=text]{background:#0e1929;color:white;border:1px solid #425770;border-radius:8px;padding:9px;width:100%;font:inherit}input:focus-visible,button:focus-visible{outline:2px solid var(--green);outline-offset:2px}.row{display:grid;grid-template-columns:1fr 1fr;gap:11px}.field{margin-bottom:13px}.filedrop{display:block;padding:28px 10px;border-radius:10px;border:2px dashed #52718e;background:#14273b;cursor:pointer;text-align:center}.filedrop:hover,.filedrop.drag{background:#1e3950;border-color:var(--green)}.filedrop input{display:none}.filedrop b{display:block;margin-top:7px;overflow-wrap:anywhere}.filedrop small{display:block;color:var(--mute);margin-top:7px}.check{display:flex;align-items:center;gap:8px;margin:5px 0 14px;color:var(--text);font-weight:400}.check input{accent-color:var(--green)}button{background:#29405a;color:var(--text);border:1px solid #4b6482;padding:10px 14px;border-radius:9px;cursor:pointer;font:700 13px system-ui}button.primary{background:var(--green);color:#0b2420;border-color:var(--green);width:100%}button:disabled{opacity:.45;cursor:not-allowed}.status{color:var(--mute);font-size:12px;margin-top:10px;line-height:1.4}.error{color:#ffa0a0}.progress{border:1px solid #3e566c;background:#0d1b2a;border-radius:10px;padding:11px;margin-top:12px}.bartrack{height:10px;border-radius:8px;background:#263a50;overflow:hidden;margin:10px 0 7px}.barfill{height:100%;width:0%;background:linear-gradient(90deg,#46b9c6,#81dfbd);border-radius:8px;transition:width .16s ease}.barlabel{display:flex;justify-content:space-between;color:#cddbea;font-size:12px;gap:8px}.muted{color:var(--mute)}.note{line-height:1.55;font-size:12px}.previewhead,.codehead{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.legend{display:flex;gap:12px;font-size:11px;color:var(--mute)}.dot{display:inline-block;width:11px;height:3px;margin-right:5px;vertical-align:middle;background:var(--green)}.dot.travel{background:var(--blue)}.canvaswrap{height:min(55vh,510px);min-height:300px;overflow:hidden;border:1px solid #40536a;border-radius:10px;background:#0b1826;margin-top:13px}canvas{display:block;width:100%;height:100%}.scrub{display:flex;gap:14px;align-items:center;margin-top:13px}.scrub input{flex:1;min-width:60px;accent-color:var(--green)}.mono{font:12px ui-monospace,Consolas,monospace;color:#c3d7ee}.stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.stat{padding:7px 9px;background:#21354b;color:#d4e7f6;border-radius:8px;font-size:12px}.stat strong{color:white}.codelist{height:290px;overflow:auto;border-radius:9px;border:1px solid #34495e;background:#091522;font:12px/23px ui-monospace,Consolas,monospace;scrollbar-color:#49637c #0d1b2a}.line{display:flex;padding:0 10px;white-space:pre;min-width:max-content;cursor:pointer}.line .ln{color:#6e869b;min-width:48px;user-select:none}.line.active{background:#235447}.line:hover{background:#29415a}.foot{font-size:12px;color:#8eabc1;text-align:center;padding:0 20px 25px}@media(max-width:880px){main{grid-template-columns:1fr}.canvaswrap{height:375px}}@media(max-width:440px){.box{padding:13px}.canvaswrap{height:270px;min-height:260px}.scrub{gap:8px}}
 </style></head><body><header><div><div class="tag">Vector → motion</div><h1>Plotter Studio ↗</h1><p>SVG to pen-plotter G-code, with layer pauses and motion preview.</p></div><span class="tag">Local app</span></header><main><section>
 <div class="box"><div class="title"><span class="number">1</span> Load SVG</div><label class="filedrop" id="drop"><input id="file" type="file" accept=".svg,image/svg+xml"><span style="color:var(--green);font-size:30px">⇧</span><b id="filename">Choose or drop an SVG file</b><small>No file-size limit. Complex geometry is still capped.</small></label><div class="status" id="fileinfo">Ready for your artwork.</div></div>
-<div class="box"><div class="title"><span class="number">2</span> Plot layout</div><div class="row"><div class="field"><label for="width">Paper width · mm</label><input id="width" type="number" value="180" min="1" max="1000"></div><div class="field"><label for="height">Paper height · mm</label><input id="height" type="number" value="180" min="1" max="1000"></div><div class="field"><label for="margin">Margin · mm</label><input id="margin" type="number" value="10" min="0" max="200"></div><div class="field"><label for="spacing">Point spacing · mm</label><input id="spacing" type="number" value="0.8" min="0.05" max="10" step="0.1"></div><div class="field"><label for="feed">Draw feed · mm/min</label><input id="feed" type="number" value="1500" min="1"></div><div class="field"><label for="travel">Travel feed · mm/min</label><input id="travel" type="number" value="3000" min="1"></div></div><label class="check"><input id="flip" type="checkbox" checked> Flip SVG Y axis for plotter</label></div>
+<div class="box"><div class="title"><span class="number">2</span> Plot layout</div><div class="field" style="margin-bottom:14px"><label for="paperPreset">Paper / envelope size</label>
+<div style="display:grid;grid-template-columns:minmax(0,1fr) 125px;gap:9px">
+<select id="paperPreset" aria-label="Standard paper or envelope size" style="width:100%;padding:9px;background:#0e1929;color:#edf3fd;border:1px solid #4b6482;border-radius:8px">
+<option value="custom">Custom size</option>
+<optgroup label="US paper">
+<option value="letter">Letter · 8½ × 11 in (216 × 280 mm)</option>
+<option value="legal">Legal · 8½ × 14 in (216 × 356 mm)</option>
+<option value="tabloid">Tabloid · 11 × 17 in (279 × 432 mm)</option>
+<option value="halfletter">Half Letter · 5½ × 8½ in (140 × 216 mm)</option>
+<option value="executive">Executive · 7¼ × 10½ in (184 × 267 mm)</option>
+</optgroup>
+<optgroup label="ISO / European paper">
+<option value="a2">A2 · 420 × 594 mm</option>
+<option value="a3">A3 · 297 × 420 mm</option>
+<option value="a4">A4 · 210 × 297 mm</option>
+<option value="a5">A5 · 148 × 210 mm</option>
+<option value="a6">A6 · 105 × 148 mm</option>
+<option value="a7">A7 · 74 × 105 mm</option>
+<option value="b5">B5 · 176 × 250 mm</option>
+</optgroup>
+<optgroup label="US envelopes">
+<option value="env6">#6¾ · 92 × 165 mm</option>
+<option value="env9">#9 · 98 × 225 mm</option>
+<option value="env10">#10 · 105 × 241 mm</option>
+<option value="enva2">A2 invitation · 111 × 146 mm</option>
+<option value="enva7">A7 invitation · 133 × 184 mm</option>
+<option value="env9x12">Catalog 9 × 12 in · 229 × 305 mm</option>
+</optgroup>
+<optgroup label="ISO / European envelopes">
+<option value="dl">DL · 110 × 220 mm</option>
+<option value="c4">C4 · 229 × 324 mm</option>
+<option value="c5">C5 · 162 × 229 mm</option>
+<option value="c6">C6 · 114 × 162 mm</option>
+</optgroup></select>
+<select id="paperOrientation" aria-label="Paper orientation" style="width:100%;padding:9px;background:#0e1929;color:#edf3fd;border:1px solid #4b6482;border-radius:8px">
+<option value="portrait">Portrait</option><option value="landscape">Landscape</option>
+</select></div><div style="font-size:11px;color:#a2b7cd;margin-top:6px">Choosing a preset fills width and height. You can still edit them manually.</div></div>
+<div class="row"><div class="field"><label for="width">Paper width · mm</label><input id="width" type="number" value="180" min="1" max="1000"></div><div class="field"><label for="height">Paper height · mm</label><input id="height" type="number" value="180" min="1" max="1000"></div><div class="field"><label for="margin">Margin · mm</label><input id="margin" type="number" value="10" min="0" max="200"></div><div class="field"><label for="spacing">Point spacing · mm</label><input id="spacing" type="number" value="0.8" min="0.05" max="10" step="0.1"></div><div class="field"><label for="feed">Draw feed · mm/min</label><input id="feed" type="number" value="1500" min="1"></div><div class="field"><label for="travel">Travel feed · mm/min</label><input id="travel" type="number" value="3000" min="1"></div></div><label class="check"><input id="flip" type="checkbox" checked> Flip SVG Y axis for plotter</label></div>
 <div class="box"><div class="title"><span class="number">3</span> Pen controls</div><div class="row"><div class="field"><label for="up">Pen up command</label><input id="up" type="text" value="M5"></div><div class="field"><label for="down">Pen down command</label><input id="down" type="text" value="M3 S1000"></div></div><p class="note">Every SVG layer plots separately. Before a tool-change <b>M0</b> pause, the pen lifts and returns to <b>work X0 Y0</b>. Verify pause support on your controller.</p><button id="generate" class="primary" type="button">Generate G-code →</button><div class="status" id="status" role="status">Waiting for SVG file.</div><div class="progress" id="progressbox" hidden role="group" aria-label="Conversion progress"><div class="barlabel"><span id="stage">Preparing</span><strong id="pct">0%</strong></div><div class="bartrack" role="progressbar" id="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="barfill" id="fill"></div></div></div></div></section>
 <section><div class="box"><div class="previewhead"><div class="title" style="margin:0"><span class="number">4</span> Toolpath preview</div><div class="legend"><span><i class="dot"></i>Pen down</span><span><i class="dot travel"></i>Travel</span></div></div><div class="canvaswrap"><canvas id="canvas" aria-label="Active toolpath drawing"></canvas></div><div class="scrub"><button type="button" id="play" disabled>▶ Play</button><input type="range" id="scrubber" min="0" max="1" value="0" disabled aria-label="Scrub through G-code"><span class="mono" id="position">0 / 0</span></div><div class="stats" id="stats"><span class="stat">Load an SVG to preview its plot.</span></div></div><div class="box"><div class="codehead"><div class="title" style="margin:0"><span class="number">5</span> G-code</div><button id="download" type="button" disabled>↓ Download .gcode</button></div><div class="codelist" id="code" tabindex="0" aria-label="G-code lines, click to jump" style="margin-top:13px"><div class="line muted">No G-code generated yet.</div></div><p class="note">Scrub the timeline, click any code line, or play through the job. Playback stops at tool-change pauses until you select Resume.</p></div></section></main><div class="foot">Verify pen controls, work origin and motion limits before sending G-code to a machine.</div>
 <script>
@@ -255,6 +292,58 @@ $('play').addEventListener('click',()=>{if(!job)return;if(running){stop();return
 $('download').addEventListener('click',()=>{if(!job)return;let url=URL.createObjectURL(new Blob([job.gcode],{type:'text/plain'})),a=document.createElement('a');a.href=url;a.download=name+'.gcode';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
 function draw(){const w=cv.clientWidth,h=cv.clientHeight;if(!w||!h)return;const dpr=window.devicePixelRatio||1;cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);ctx.fillStyle='#0b1826';ctx.fillRect(0,0,w,h);if(!job){ctx.font='14px system-ui';ctx.fillStyle='#8da9c1';ctx.textAlign='center';ctx.fillText('Plot preview will appear here',w/2,h/2);return}let pw=job.stats.width,ph=job.stats.height,scale=Math.min((w-42)/pw,(h-42)/ph),ox=(w-pw*scale)/2,oy=(h-ph*scale)/2;ctx.fillStyle='#fcfffc';ctx.fillRect(ox,oy,pw*scale,ph*scale);ctx.strokeStyle='#416078';ctx.strokeRect(ox,oy,pw*scale,ph*scale);let toCanvas=p=>[ox+p[0]*scale,oy+(ph-p[1])*scale],last=null;for(let item of job.events){if(item.i>at)break;let a=toCanvas(item.a),b=toCanvas(item.b);ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=item.draw?'#148f79':'#95b1c8';ctx.lineWidth=item.draw?1.7:1;ctx.setLineDash(item.draw?[]:[3,4]);ctx.stroke();last=b}ctx.setLineDash([]);if(last){ctx.beginPath();ctx.arc(last[0],last[1],4.5,0,Math.PI*2);ctx.fillStyle='#ef7777';ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.stroke()}if(job.pauses.includes(at)){ctx.fillStyle='rgba(15,44,49,.94)';ctx.fillRect(ox+10,oy+10,218,42);ctx.fillStyle='#7cdec0';ctx.font='bold 13px system-ui';ctx.textAlign='left';ctx.fillText('PARKED · CHANGE PEN',ox+20,oy+36)}ctx.font='11px monospace';ctx.textAlign='left';ctx.fillStyle='#8aabc1';ctx.fillText('X0 Y0',5,h-5)}
 window.addEventListener('resize',draw);if(window.ResizeObserver)new ResizeObserver(draw).observe(cv.parentElement);draw();})();
+</script><script>
+/* PLOTTER_LAYOUT_PRESETS_V1: Save plot layout on this device in this browser. */
+(()=>{'use strict';
+const KEY='plotterStudio.plotLayout.v1';
+const DISCRETE={
+ letter:[216,280],legal:[216,356],tabloid:[279,432],halfletter:[140,216],executive:[184,267],
+ a2:[420,594],a3:[297,420],a4:[210,297],a5:[148,210],a6:[105,148],a7:[74,105],b5:[176,250],
+ env6:[92,165],env9:[98,225],env10:[105,241],enva2:[111,146],enva7:[133,184],env9x12:[229,305],
+ dl:[110,220],c4:[229,324],c5:[162,229],c6:[114,162]
+};
+const get=id=>document.getElementById(id);
+const ids=['width','height','margin','step','spacing','feed','travel','flip','paperPreset','paperOrientation'];
+const settings=ids.filter(id=>get(id));
+const preset=get('paperPreset'),orientation=get('paperOrientation'),width=get('width'),height=get('height');
+if(!preset||!orientation||!width||!height)return;
+let restoring=false;
+function valid(el,value){
+ if(el.type==='checkbox')return typeof value==='boolean';
+ if(el.type==='number'){
+  const n=Number(value),lo=el.min===''?-Infinity:Number(el.min),hi=el.max===''?Infinity:Number(el.max);
+  return value!==''&&Number.isFinite(n)&&n>=lo&&n<=hi;
+ }
+ return typeof value==='string';
+}
+function save(){if(restoring)return;const data={};for(const id of settings){const el=get(id);data[id]=el.type==='checkbox'?el.checked:el.value;}try{localStorage.setItem(KEY,JSON.stringify(data))}catch(e){/* Browsers with storage disabled still work. */}}
+function applyPreset(){const dims=DISCRETE[preset.value];if(!dims)return;const pair=orientation.value==='landscape'?[dims[1],dims[0]]:dims;width.value=String(pair[0]);height.value=String(pair[1]);save()}
+function identifySize(){const x=Number(width.value),y=Number(height.value);for(const [id,[w,h]] of Object.entries(DISCRETE)){
+ if(x===w&&y===h){preset.value=id;orientation.value='portrait';return}
+ if(x===h&&y===w){preset.value=id;orientation.value='landscape';return}
+ }preset.value='custom';
+}
+try{const saved=JSON.parse(localStorage.getItem(KEY)||'null');if(saved&&typeof saved==='object'&&!Array.isArray(saved)){
+ restoring=true;
+ for(const id of settings){const el=get(id);if(Object.prototype.hasOwnProperty.call(saved,id)&&valid(el,saved[id])){
+  if(el.type==='checkbox')el.checked=saved[id];else el.value=saved[id];
+ }}
+ restoring=false;
+ // Derive the preset from the actual restored dimensions so manual sizes stay custom.
+ identifySize();
+}}catch(e){restoring=false}
+// Save immediately on editing, not just when Generate is clicked.
+for(const id of settings){if(id==='paperPreset'||id==='paperOrientation')continue;const el=get(id);
+ el.addEventListener('input',()=>{if(id==='width'||id==='height')identifySize();save()});
+ el.addEventListener('change',()=>{if(id==='width'||id==='height')identifySize();save()});
+}
+preset.addEventListener('change',applyPreset);
+orientation.addEventListener('change',()=>{
+ if(DISCRETE[preset.value])applyPreset();else{const x=width.value;width.value=height.value;height.value=x;save()}
+});
+// Initialize selector to match defaults even if there is no stored state.
+identifySize();
+})();
 </script></body></html>'''
 
 
