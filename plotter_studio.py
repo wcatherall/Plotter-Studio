@@ -1,289 +1,260 @@
 #!/usr/bin/env python3
-"""Plotter Studio: local SVG-to-G-code converter and interactive preview.
-Dependency: pip install svgelements
-Run: python plotter_studio.py
+"""Plotter Studio: open this file to launch the local SVG-to-G-code web app.
+Install prerequisite: python -m pip install svgelements
 """
 import io
 import json
 import math
 import re
 import webbrowser
-from threading import Timer
-from xml.etree import ElementTree as ET
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from threading import Timer
+from pathlib import Path
 
 try:
-    from svgelements import SVG, Shape, Path, Move
+    from svgelements import SVG, Shape, Path as SVGPath, Move
 except ImportError:
-    raise SystemExit("Missing dependency. Run: python -m pip install svgelements")
+    raise SystemExit('Install svgelements: python -m pip install svgelements')
 
 HOST, PORT = '127.0.0.1', 8765
-MAX_BYTES = 2 * 1024 * 1024
-MAX_POINTS = 65000
+MAX_POINTS = 1000000   # Geometry safety cap, NOT a file-size cap.
 
 
-def number(value, default, low, high):
+def config_number(opts, key, default, low, high):
     try:
-        n = float(value)
-        return n if math.isfinite(n) and low <= n <= high else default
+        n = float(opts.get(key, default))
+        if math.isfinite(n) and low <= n <= high:
+            return n
     except (ValueError, TypeError):
-        return default
-
-
-def command(s, default):
-    s = str(s or default).strip().upper()
-    # Single non-motion G-code command. Do not permit comments, arbitrary newlines, or injected sequences.
-    if not re.fullmatch(r'[GM]\d+(?:\s+[A-Z][-+]?\d+(?:\.\d+)?){0,3}', s):
-        raise ValueError('Pen commands must be single G-code lines, e.g. M5 or M3 S1000.')
-    if s.startswith(('G0', 'G1', 'G2', 'G3', 'G20', 'G21', 'G90', 'G91', 'G92')):
-        raise ValueError('Pen commands cannot change XY motion, units, or position mode.')
-    return s
-
-
-def get_subpaths(svg_bytes, spacing_px_hint):
-    if b'<!DOCTYPE' in svg_bytes.upper() or b'<!ENTITY' in svg_bytes.upper():
-        raise ValueError('SVG files with DOCTYPE or ENTITY declarations are not supported.')
-    try:
-        root = ET.fromstring(svg_bytes)
-    except ET.ParseError as exc:
-        raise ValueError('Invalid SVG XML: ' + str(exc)) from exc
-    ns = '{http://www.inkscape.org/namespaces/inkscape}'
-    def local(el):
-        return el.tag.rsplit('}', 1)[-1]
-    explicit = [el for el in root.iter() if local(el) == 'g' and
-                el.get(ns + 'groupmode') == 'layer']
-    # If no editor-specific layers exist, multiple top-level groups count as pages.
-    fallback = [el for el in root if local(el) == 'g'] if not explicit else []
-    layers = explicit if explicit else fallback if len(fallback) > 1 else []
-    layer_ids = {id(el): i + 1 for i, el in enumerate(layers)}
-    names = {i + 1: (el.get(ns + 'label') or el.get('id') or 'Layer ' + str(i + 1))
-             for i, el in enumerate(layers)}
-    used_ids = {el.get('id') for el in root.iter() if el.get('id')}
-    group_of = {}
-    counter = 0
-    def walk(el, active=0):
-        nonlocal counter
-        active = layer_ids.get(id(el), active)
-        if local(el) in ('path', 'line', 'polyline', 'polygon', 'rect', 'circle', 'ellipse'):
-            obj_id = el.get('id')
-            if not obj_id:
-                while True:
-                    counter += 1
-                    obj_id = '_plotter_auto_' + str(counter)
-                    if obj_id not in used_ids:
-                        used_ids.add(obj_id)
-                        break
-                el.set('id', obj_id)
-            group_of[obj_id] = active
-        for child in el:
-            walk(child, active)
-    walk(root)
-    try:
-        svg = SVG.parse(io.BytesIO(ET.tostring(root, encoding='utf-8')),
-                        reify=True, ppi=96)
-    except Exception as exc:
-        raise ValueError(f'Invalid SVG: {str(exc)[:160]}') from exc
-    paths = []
-    count = 0
-    try:
-        bounds = svg.bbox()
-        maxdim = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
-        spacing_px_hint = max(maxdim / 320, 0.0001)
-    except (ValueError, TypeError, AttributeError):
         pass
-    for element in svg.elements():
-        if not isinstance(element, Shape):
-            continue
+    raise ValueError(f'{key} must be between {low} and {high}.')
+
+
+def pen_command(opts, key, default):
+    cmd = str(opts.get(key) or default).upper().strip()
+    if not re.fullmatch(r'[GM]\d+(?:\s+[A-Z][-+]?\d+(?:\.\d+)?){0,3}', cmd):
+        raise ValueError(f'Invalid {key} command. Use one G-code command, such as M5 or M3 S1000.')
+    if cmd.startswith('G'):
+        raise ValueError('Use M-code pen commands; G-code commands can alter motion or position.')
+    return cmd
+
+
+def scan_svg(svg_text, progress):
+    if not isinstance(svg_text, str) or not svg_text.lstrip().startswith('<'):
+        raise ValueError('Select an SVG vector drawing.')
+    raw = svg_text.encode('utf-8')
+    upper = raw.upper()
+    if b'<!DOCTYPE' in upper or b'<!ENTITY' in upper:
+        raise ValueError('External entities / DOCTYPE are not supported.')
+    progress(15, 'Inspecting SVG XML and layers')
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise ValueError(f'Invalid SVG XML: {exc}') from exc
+    if root.tag.rsplit('}', 1)[-1] != 'svg':
+        raise ValueError('The document is not an SVG.')
+    ink = '{http://www.inkscape.org/namespaces/inkscape}'
+    def tag(el):
+        return el.tag.rsplit('}', 1)[-1]
+    explicit = [el for el in root.iter() if tag(el) == 'g' and el.get(ink + 'groupmode') == 'layer']
+    fallback = [el for el in root if tag(el) == 'g'] if not explicit else []
+    layer_elements = explicit if explicit else fallback if len(fallback) > 1 else []
+    layer_idx = {id(el): x + 1 for x, el in enumerate(layer_elements)}
+    layer_names = {x + 1: (el.get(ink + 'label') or el.get('id') or f'Layer {x+1}')
+                   for x, el in enumerate(layer_elements)}
+    existing = {el.get('id') for el in root.iter() if el.get('id')}
+    group_for = {}
+    serial = 0
+    def walk(el, group=0):
+        nonlocal serial
+        group = layer_idx.get(id(el), group)
+        if tag(el) in ('path', 'line', 'polyline', 'polygon', 'rect', 'circle', 'ellipse'):
+            item_id = el.get('id')
+            if not item_id:
+                while True:
+                    serial += 1
+                    item_id = '_ps_element_' + str(serial)
+                    if item_id not in existing:
+                        existing.add(item_id)
+                        break
+                el.set('id', item_id)
+            group_for[item_id] = group
+        for child in el:
+            walk(child, group)
+    walk(root)
+    progress(22, 'Parsing vector geometry')
+    try:
+        svg = SVG.parse(io.BytesIO(ET.tostring(root, encoding='utf-8')), reify=True, ppi=96)
+    except Exception as exc:
+        raise ValueError('Unable to parse SVG: ' + str(exc)[:140]) from exc
+    try:
+        box = svg.bbox()
+        dimension = max(box[2] - box[0], box[3] - box[1], 0.001)
+    except (TypeError, ValueError):
+        dimension = 100
+    source_spacing = max(0.0001, dimension / 320)
+    elements = [el for el in svg.elements() if isinstance(el, Shape)]
+    if not elements:
+        raise ValueError('No vector shapes found. Convert text and images to paths first.')
+    progress(25, f'Sampling {len(elements)} vector shapes')
+    grouped = {}
+    point_count = 0
+    for ind, element in enumerate(elements):
         vals = getattr(element, 'values', {}) or {}
         if vals.get('display') == 'none' or vals.get('visibility') == 'hidden':
             continue
         try:
-            path = Path(element)
+            shape = SVGPath(element)
         except (ValueError, TypeError, AttributeError):
             continue
-        group = group_of.get(getattr(element, 'id', None), 0)
+        layer = group_for.get(getattr(element, 'id', None), 0)
         current = []
-        for seg in path:
-            if isinstance(seg, Move):
+        for segment in shape:
+            if isinstance(segment, Move):
                 if len(current) > 1:
-                    paths.append((group, current))
+                    grouped.setdefault(layer, []).append(current)
                 current = []
                 try:
-                    p = seg.end
+                    p = segment.end
                     current.append((float(p.real), float(p.imag)))
-                except (ValueError, TypeError, AttributeError):
+                except (TypeError, ValueError, AttributeError):
                     pass
                 continue
-            if not hasattr(seg, 'point'):
+            if not hasattr(segment, 'point'):
                 continue
             try:
-                length = float(seg.length(error=0.2))
-            except (ValueError, AttributeError, TypeError):
+                length = float(segment.length(error=0.2))
+            except (TypeError, ValueError, AttributeError):
                 try:
-                    length = abs(seg.end - seg.start)
-                except (ValueError, AttributeError, TypeError):
+                    length = float(abs(segment.end - segment.start))
+                except (TypeError, ValueError, AttributeError):
                     continue
             if not math.isfinite(length):
                 continue
-            steps = max(1, min(1500, math.ceil(length / spacing_px_hint)))
-            for j in range(steps + (0 if current else 1)):
-                t = (j + 1) / steps if current else j / steps
+            samples = min(1500, max(1, math.ceil(length / source_spacing)))
+            for j in range((1 if current else 0), samples + 1):
                 try:
-                    p = seg.point(min(1, t))
-                    xy = (float(p.real), float(p.imag))
-                except (ValueError, AttributeError, TypeError, ZeroDivisionError):
+                    p = segment.point(j / samples)
+                    pt = (float(p.real), float(p.imag))
+                except (ValueError, TypeError, AttributeError, ZeroDivisionError):
                     continue
-                if all(math.isfinite(v) for v in xy) and (not current or math.dist(current[-1], xy) > 1e-7):
-                    current.append(xy)
-                    count += 1
-                    if count > MAX_POINTS:
-                        raise ValueError('SVG is too complex. Try simplifying the artwork.')
+                if all(map(math.isfinite, pt)) and (not current or math.dist(current[-1], pt) > 1e-7):
+                    current.append(pt)
+                    point_count += 1
+                    if point_count > MAX_POINTS:
+                        raise ValueError('Artwork has too many sampled points. Simplify SVG paths.')
         if len(current) > 1:
-            paths.append((group, current))
-    if not paths:
-        raise ValueError('No drawable SVG outlines found. Convert text to paths and use vector shapes.')
-    # Unlayered elements are first, then named layers in document order.
-    grouped = {}
-    for group, points in paths:
-        grouped.setdefault(group, []).append(points)
-    return [(names.get(g, 'Artwork') if layers else 'Artwork', grouped[g])
-            for g in sorted(grouped)]
+            grouped.setdefault(layer, []).append(current)
+        if ind % max(1, len(elements) // 50) == 0 or ind == len(elements)-1:
+            progress(25 + 35 * (ind+1)/len(elements), f'Sampling shape {ind+1} of {len(elements)}')
+    if not grouped:
+        raise ValueError('No drawable vector outlines found.')
+    return [(layer_names.get(group, 'Artwork'), grouped[group]) for group in sorted(grouped)]
 
 
-def generate(data):
-    content = data.get('svg', '')
-    if not isinstance(content, str) or not content.lstrip().startswith('<'):
-        raise ValueError('Please load a valid SVG file.')
-    src = content.encode('utf-8')
-    if len(src) > MAX_BYTES:
-        raise ValueError('SVG exceeds the 2 MB file limit.')
-    width = number(data.get('width'), 180, 1, 1000)
-    height = number(data.get('height'), 180, 1, 1000)
-    margin = number(data.get('margin'), 10, 0, 200)
-    step = number(data.get('step'), 0.8, 0.05, 10)
-    feed = number(data.get('feed'), 1500, 1, 20000)
-    travel = number(data.get('travel'), 3000, 1, 30000)
-    if width <= 2 * margin or height <= 2 * margin:
-        raise ValueError('Margins must be smaller than half the paper size.')
-    up = command(data.get('up'), 'M5')
-    down = command(data.get('down'), 'M3 S1000')
+def convert(request, progress=lambda percent, message: None):
+    width = config_number(request, 'width', 180, 1, 1000)
+    height = config_number(request, 'height', 180, 1, 1000)
+    margin = config_number(request, 'margin', 10, 0, 200)
+    spacing = config_number(request, 'spacing', 0.8, 0.05, 10)
+    speed = config_number(request, 'feed', 1500, 1, 20000)
+    travel = config_number(request, 'travel', 3000, 1, 30000)
+    if min(width, height) <= margin * 2:
+        raise ValueError('Margins must be less than half the paper size.')
+    up, down = pen_command(request, 'up', 'M5'), pen_command(request, 'down', 'M3 S1000')
     if up == down:
         raise ValueError('Pen-up and pen-down commands must differ.')
-    flip_y = bool(data.get('flip', True))
-    # First extract sufficiently fine curves in SVG coordinate units, then resample in mm.
-    layers = get_subpaths(src, 1.0)
-    coords = [xy for _, subpaths in layers for path in subpaths for xy in path]
-    minx = min(x for x, y in coords)
-    maxx = max(x for x, y in coords)
-    miny = min(y for x, y in coords)
-    maxy = max(y for x, y in coords)
-    extentx, extenty = maxx - minx, maxy - miny
-    if max(extentx, extenty) == 0:
-        raise ValueError('SVG geometry has no area.')
-    scale = min((width - 2 * margin) / max(extentx, 1e-9), (height - 2 * margin) / max(extenty, 1e-9))
-    offset_x = (width - extentx * scale) / 2
-    offset_y = (height - extenty * scale) / 2
+    flip_y = request.get('flip', True) is not False
+    layers = scan_svg(request.get('svg', ''), progress)
+    progress(60, 'Scaling artwork to fit the paper')
+    all_points = [pt for _, paths in layers for path in paths for pt in path]
+    minx = min(p[0] for p in all_points)
+    maxx = max(p[0] for p in all_points)
+    miny = min(p[1] for p in all_points)
+    maxy = max(p[1] for p in all_points)
+    spanx, spany = maxx - minx, maxy - miny
+    if max(spanx, spany) < 1e-10:
+        raise ValueError('Artwork has no plotted extent.')
+    scale = min((width-2*margin)/max(spanx, 1e-10), (height-2*margin)/max(spany, 1e-10))
+    padx, pady = (width-spanx*scale)/2, (height-spany*scale)/2
     def mapped(p):
-        x = offset_x + (p[0] - minx) * scale
-        y = offset_y + ((maxy - p[1]) if flip_y else (p[1] - miny)) * scale
-        return (x, y)
-    # Use target-space distance tolerance by resampling the source geometry.
-    resolved_layers = []
-    output_count = 0
-    for layer_name, subpaths in layers:
-        layer_paths = []
-        for subpath in subpaths:
-            src_points = [mapped(p) for p in subpath]
-            out = [src_points[0]]
-            for i in range(1, len(src_points)):
-                a, b = out[-1], src_points[i]
-                dist = math.dist(a, b)
-                if dist < 1e-7:
-                    continue
-                n = max(1, math.ceil(dist / step))
-                for k in range(1, n + 1):
-                    out.append((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n))
-                    if output_count + len(out) > MAX_POINTS:
-                        raise ValueError('Too many output points. Increase point spacing.')
-            if len(out) > 1:
-                layer_paths.append(out)
-                output_count += len(out)
-        if layer_paths:
-            resolved_layers.append((layer_name, layer_paths))
-    if not resolved_layers:
-        raise ValueError('No drawable paths remain after conversion.')
-
-    lines = ['; Plotter Studio - SVG to G-code', 'G21 ; millimeters',
-             'G90 ; absolute positioning', f'G0 F{travel:.0f}', up]
-    events, pauses = [], []
+        return (padx + (p[0]-minx)*scale,
+                pady + ((maxy-p[1]) if flip_y else (p[1]-miny))*scale)
+    lines = ['; Plotter Studio', 'G21 ; mm', 'G90 ; absolute work coordinates', f'G0 F{travel:.0f}', up]
+    events, pauses, num_paths, num_draws = [], [], 0, 0
     pos = (0.0, 0.0)
-    for layer_num, (layer_name, paths) in enumerate(resolved_layers):
-        safe_name = re.sub(r'[^A-Za-z0-9 _.,-]', '', layer_name)[:70] or 'Untitled'
-        lines.append(f'; Layer {layer_num + 1}: {safe_name}')
-        for subpath in paths:
-            p = subpath[0]
-            lines.append(f'G0 X{p[0]:.3f} Y{p[1]:.3f} F{travel:.0f}')
-            events.append({'i': len(lines)-1, 'a': pos, 'b': p, 'draw': False})
-            pos = p
+    output_points = 0
+    for li, (name, paths) in enumerate(layers):
+        label = re.sub(r'[^a-zA-Z0-9 _.,-]+', '', name)[:64] or f'Layer {li+1}'
+        lines.append(f'; Layer {li + 1}: {label}')
+        for pts in paths:
+            pts = [mapped(p) for p in pts]
+            if len(pts) < 2:
+                continue
+            num_paths += 1
+            start = pts[0]
+            lines.append(f'G0 X{start[0]:.3f} Y{start[1]:.3f} F{travel:.0f}')
+            events.append({'i': len(lines)-1, 'a': pos, 'b': start, 'draw': False})
+            pos = start
             lines.append(down)
-            for p in subpath[1:]:
-                if math.dist(pos, p) < 0.0005:
+            for target in pts[1:]:
+                a = pos
+                d = math.dist(a, target)
+                if d < 0.0005:
                     continue
-                lines.append(f'G1 X{p[0]:.3f} Y{p[1]:.3f} F{feed:.0f}')
-                events.append({'i': len(lines)-1, 'a': pos, 'b': p, 'draw': True})
-                pos = p
+                n = max(1, math.ceil(d / spacing))
+                for j in range(1, n + 1):
+                    b = (a[0]+j*(target[0]-a[0])/n, a[1]+j*(target[1]-a[1])/n)
+                    lines.append(f'G1 X{b[0]:.3f} Y{b[1]:.3f} F{speed:.0f}')
+                    events.append({'i': len(lines)-1, 'a': pos, 'b': b, 'draw': True})
+                    pos = b
+                    num_draws += 1
+                    output_points += 1
+                    if output_points > MAX_POINTS:
+                        raise ValueError('Too many plot moves. Increase point spacing or simplify paths.')
             lines.append(up)
-        # Return to the current WORK origin (G90 X0 Y0) before swapping a pen.
         lines.append(f'G0 X0.000 Y0.000 F{travel:.0f}')
-        events.append({'i': len(lines)-1, 'a': pos, 'b': [0, 0], 'draw': False})
+        events.append({'i': len(lines)-1, 'a': pos, 'b': (0, 0), 'draw': False})
         pos = (0.0, 0.0)
-        if layer_num < len(resolved_layers) - 1:
-            lines.append(f'; Tool change: next layer {layer_num + 2}')
+        if li < len(layers)-1:
+            lines.append(f'; Change pen for layer {li+2}')
             lines.append('M0')
             pauses.append(len(lines)-1)
-    lines += ['; End of plot']
-    if len(lines) > 75000:
-        raise ValueError('G-code is too long. Increase point spacing.')
-    return {'gcode': '\n'.join(lines) + '\n', 'events': events, 'lines': lines,
-            'pauses': pauses,
-            'layerNames': [name for name, _ in resolved_layers],
-            'stats': {'layers': len(resolved_layers),
-                      'paths': sum(len(paths) for _, paths in resolved_layers),
-                      'segments': sum(len(path)-1 for _, paths in resolved_layers for path in paths),
-                      'width': round(extentx * scale, 1), 'height': round(extenty * scale, 1),
-                      'paperWidth': width, 'paperHeight': height}}
+        progress(63 + 33*(li+1)/len(layers), f'Generating layer {li+1} of {len(layers)}')
+    lines.append('; End of plot')
+    progress(99, 'Finalizing G-code and preview')
+    return {'lines': lines, 'gcode': '\n'.join(lines) + '\n', 'events': events, 'pauses': pauses,
+            'stats': {'layers': len(layers), 'shapes': num_paths, 'moves': num_draws,
+                      'width': width, 'height': height,
+                      'drawingWidth': round(spanx*scale, 1), 'drawingHeight': round(spany*scale, 1)},
+            'layerNames': [name for name, _ in layers]}
 
 
-HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Plotter Studio · SVG → G-code</title>
-<style>
-:root{color-scheme:dark;--bg:#0d1421;--panel:#161f30;--card:#1c293b;--border:#304057;--muted:#9cacc1;--ink:#edf3fd;--accent:#78ddc0;--blue:#8ebdff}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,Segoe UI,sans-serif}header{padding:22px clamp(16px,3vw,40px);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.kicker{font-size:11px;color:var(--accent);letter-spacing:2px;text-transform:uppercase;font-weight:700}h1{font-size:25px;margin:3px 0;letter-spacing:-.8px}header p{margin:5px 0 0;color:var(--muted)}.pill{border:1px solid #346553;background:#12362e;padding:7px 10px;border-radius:20px;color:var(--accent);font-size:12px}main{padding:22px clamp(16px,3vw,40px);display:grid;grid-template-columns:minmax(270px,350px) minmax(0,1fr);gap:20px;align-items:start;max-width:1600px;margin:auto}.side,.workspace{min-width:0}.box{background:var(--panel);border:1px solid var(--border);border-radius:15px;padding:19px;margin-bottom:16px;box-shadow:0 8px 25px #0002}.title{font-size:15px;font-weight:750;display:flex;align-items:center;gap:8px;margin-bottom:13px}.num{display:grid;place-items:center;width:23px;height:23px;border-radius:7px;background:#284637;color:var(--accent);font-size:12px}label{display:block;color:#c3d0e2;font-weight:600;margin:0 0 6px;font-size:12px}.field{margin-bottom:12px}input[type=number],input[type=text],select{width:100%;border:1px solid #41536a;background:#0d1827;color:var(--ink);border-radius:8px;padding:9px 10px;outline:none;font:inherit}input:focus-visible,button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.drop{display:block;cursor:pointer;border:1.5px dashed #4d6883;text-align:center;border-radius:12px;padding:22px 10px;background:#14253a;transition:.2s}.drop:hover,.drop.drag{background:#1c3850;border-color:var(--accent)}.drop strong{display:block;margin:7px 0 3px}.drop small,.hint{font-size:12px;color:var(--muted)}.drop input{display:none}.check{display:flex;align-items:center;gap:9px;color:var(--ink);font-size:13px;margin:2px 0 12px}.check input{accent-color:#6ed2b7}.actions{display:flex;gap:10px}.btn{border:1px solid #435771;background:#263a52;color:var(--ink);cursor:pointer;font:700 13px system-ui;border-radius:9px;padding:10px 15px}.btn.primary{background:var(--accent);border-color:var(--accent);color:#0b2420}.btn:disabled{opacity:.4;cursor:not-allowed}.btn.full{width:100%}.muted{color:var(--muted)}.status{font-size:12px;line-height:1.6;margin-top:10px;color:var(--muted);min-height:18px}.status.error{color:#ffaaaa}.maphead{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.legend{font-size:11px;color:var(--muted);display:flex;gap:13px}.dot{display:inline-block;width:10px;height:3px;border-radius:4px;vertical-align:middle;margin-right:5px;background:var(--accent)}.dot.travel{background:#7792b8}.canvaswrap{height:min(56vh,510px);min-height:320px;border:1px solid #3e4e65;background:#0c1726;border-radius:10px;overflow:hidden}canvas{width:100%;height:100%;display:block}.scrub{display:flex;gap:12px;align-items:center;margin-top:14px}.scrub input{flex:1;accent-color:var(--accent);min-width:40px}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#bad2ec}.small{font-size:11px;color:var(--muted)}.stats{display:flex;gap:10px;margin-top:13px;flex-wrap:wrap}.stat{padding:8px 11px;background:#223147;border:1px solid #334962;border-radius:8px;color:#bfd1e5;font-size:12px}.stat b{color:#fff}.codeHeader{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap}.codeRows{background:#0b1420;border:1px solid #35475c;border-radius:9px;height:258px;overflow:auto;font:12px/22px ui-monospace,Consolas,monospace;scrollbar-color:#536d84 #142336}.codeline{display:flex;min-width:max-content;white-space:pre;padding:0 10px;cursor:pointer}.codeline .ln{display:inline-block;min-width:48px;user-select:none;color:#6e869e}.codeline.active{background:#235246;color:#eafff8}.codeline:hover{background:#2b435b}.note{color:#a5b5c9;font-size:12px;line-height:1.55;margin:0}footer{padding:0 24px 20px;text-align:center;color:#8797ad;font-size:12px}@media(max-width:880px){main{grid-template-columns:1fr}.canvaswrap{height:390px}}@media(max-width:450px){.row{grid-template-columns:1fr 1fr}.box{padding:14px}.canvaswrap{min-height:250px;height:270px}.scrub{flex-wrap:wrap}}
-</style></head><body><header><div><div class="kicker">Vector → motion</div><h1>Plotter Studio <span style="color:var(--accent)">↗</span></h1><p>Turn SVG artwork into pen-plotter G-code and inspect every movement.</p></div><span class="pill">● Local Python server</span></header>
-<main><section class="side">
-<div class="box"><div class="title"><span class="num">1</span> Artwork</div><label class="drop" id="drop"><input id="file" type="file" accept=".svg,image/svg+xml"><span style="font-size:30px;color:var(--accent)">⇧</span><strong id="fileLabel">Choose an SVG file</strong><small>or drop it here · max 2 MB</small></label><div class="status" id="fileInfo">Load a vector drawing to begin.</div></div>
-<div class="box"><div class="title"><span class="num">2</span> Plot layout</div><div class="row"><div class="field"><label for="width">Paper width · mm</label><input id="width" type="number" min="1" max="1000" value="180"></div><div class="field"><label for="height">Paper height · mm</label><input id="height" type="number" min="1" max="1000" value="180"></div></div><div class="row"><div class="field"><label for="margin">Margin · mm</label><input id="margin" type="number" min="0" max="200" step="0.5" value="10"></div><div class="field"><label for="step">Point spacing · mm</label><input id="step" type="number" min="0.05" max="10" step="0.1" value="0.8"></div></div><label class="check"><input type="checkbox" id="flip" checked> Flip SVG Y axis for plotter coordinates</label><div class="row"><div class="field"><label for="feed">Drawing feed · mm/min</label><input id="feed" type="number" min="1" value="1500"></div><div class="field"><label for="travel">Travel feed · mm/min</label><input id="travel" type="number" min="1" value="3000"></div></div></div>
-<div class="box"><div class="title"><span class="num">3</span> Pen controls</div><div class="row"><div class="field"><label for="up">Pen up · G-code</label><input id="up" type="text" value="M5" spellcheck="false"></div><div class="field"><label for="down">Pen down · G-code</label><input id="down" type="text" value="M3 S1000" spellcheck="false"></div></div><p class="note" style="margin-bottom:14px">Pen-up runs before travel, pen-down before drawing. At each layer change, the plotter returns to work X0 Y0 and emits M0. Verify your controller supports it.</p><button class="btn primary full" id="convert" type="button">Generate G-code →</button><div class="status" id="status" role="status">Ready when you are.</div></div>
-</section><section class="workspace"><div class="box"><div class="maphead"><div class="title" style="margin:0"><span class="num">4</span> Toolpath preview</div><div class="legend"><span><i class="dot"></i>Pen down</span><span><i class="dot travel"></i>Pen up</span></div></div><div class="canvaswrap" style="margin-top:14px"><canvas id="canvas" aria-label="Plotter movement preview"></canvas></div><div class="scrub"><button class="btn" type="button" id="play" disabled>▶ Play</button><input type="range" id="scrubber" min="0" max="1" value="0" disabled aria-label="Scrub through G-code"><span class="mono" id="progress">0 / 0</span></div><div class="stats" id="stats"><span class="stat">Upload a file to see a toolpath</span></div></div>
-<div class="box"><div class="codeHeader"><div class="title" style="margin:0"><span class="num">5</span> G-code</div><button class="btn" id="download" disabled type="button">↓ Download .gcode</button></div><div class="codeRows" id="codeRows" tabindex="0" aria-label="G-code lines, click a line to seek"><div class="codeline small">Generated commands will appear here.</div></div><p class="hint" style="margin:10px 0 0">Drag the scrubber, play the route, or click a G-code line. Playback stops at each M0 layer change until you press Resume. Blue = travel, mint = drawing.</p></div></section></main><footer>Check commands and travel bounds in your controller before running on hardware.</footer>
+HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Plotter Studio</title><style>
+:root{color-scheme:dark;--bg:#0d1522;--panel:#182436;--border:#304359;--text:#f2f7ff;--mute:#a2b7cd;--green:#7cdec0;--blue:#82aadd}*{box-sizing:border-box}body{background:var(--bg);color:var(--text);font:14px system-ui,Segoe UI,sans-serif;margin:0}header{padding:22px clamp(15px,3vw,38px);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;align-items:center}.tag{color:var(--green);font-size:11px;letter-spacing:2px;text-transform:uppercase;font-weight:bold}h1{font-size:27px;letter-spacing:-.8px;margin:3px 0}p{color:var(--mute);margin:5px 0}main{max-width:1600px;margin:auto;display:grid;grid-template-columns:minmax(270px,350px) minmax(0,1fr);gap:18px;padding:20px clamp(15px,3vw,38px)}section{min-width:0}.box{background:var(--panel);border:1px solid var(--border);border-radius:15px;padding:17px;margin-bottom:16px;box-shadow:0 8px 25px #0002}.title{font-size:15px;font-weight:750;margin-bottom:16px}.number{display:inline-grid;place-items:center;width:25px;height:25px;border-radius:8px;color:var(--green);background:#27463d;margin-right:7px;font-size:12px}label{display:block;font-size:12px;font-weight:650;margin:0 0 6px;color:#cfdef0}input[type=number],input[type=text]{background:#0e1929;color:white;border:1px solid #425770;border-radius:8px;padding:9px;width:100%;font:inherit}input:focus-visible,button:focus-visible{outline:2px solid var(--green);outline-offset:2px}.row{display:grid;grid-template-columns:1fr 1fr;gap:11px}.field{margin-bottom:13px}.filedrop{display:block;padding:28px 10px;border-radius:10px;border:2px dashed #52718e;background:#14273b;cursor:pointer;text-align:center}.filedrop:hover,.filedrop.drag{background:#1e3950;border-color:var(--green)}.filedrop input{display:none}.filedrop b{display:block;margin-top:7px;overflow-wrap:anywhere}.filedrop small{display:block;color:var(--mute);margin-top:7px}.check{display:flex;align-items:center;gap:8px;margin:5px 0 14px;color:var(--text);font-weight:400}.check input{accent-color:var(--green)}button{background:#29405a;color:var(--text);border:1px solid #4b6482;padding:10px 14px;border-radius:9px;cursor:pointer;font:700 13px system-ui}button.primary{background:var(--green);color:#0b2420;border-color:var(--green);width:100%}button:disabled{opacity:.45;cursor:not-allowed}.status{color:var(--mute);font-size:12px;margin-top:10px;line-height:1.4}.error{color:#ffa0a0}.progress{border:1px solid #3e566c;background:#0d1b2a;border-radius:10px;padding:11px;margin-top:12px}.bartrack{height:10px;border-radius:8px;background:#263a50;overflow:hidden;margin:10px 0 7px}.barfill{height:100%;width:0%;background:linear-gradient(90deg,#46b9c6,#81dfbd);border-radius:8px;transition:width .16s ease}.barlabel{display:flex;justify-content:space-between;color:#cddbea;font-size:12px;gap:8px}.muted{color:var(--mute)}.note{line-height:1.55;font-size:12px}.previewhead,.codehead{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.legend{display:flex;gap:12px;font-size:11px;color:var(--mute)}.dot{display:inline-block;width:11px;height:3px;margin-right:5px;vertical-align:middle;background:var(--green)}.dot.travel{background:var(--blue)}.canvaswrap{height:min(55vh,510px);min-height:300px;overflow:hidden;border:1px solid #40536a;border-radius:10px;background:#0b1826;margin-top:13px}canvas{display:block;width:100%;height:100%}.scrub{display:flex;gap:14px;align-items:center;margin-top:13px}.scrub input{flex:1;min-width:60px;accent-color:var(--green)}.mono{font:12px ui-monospace,Consolas,monospace;color:#c3d7ee}.stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.stat{padding:7px 9px;background:#21354b;color:#d4e7f6;border-radius:8px;font-size:12px}.stat strong{color:white}.codelist{height:290px;overflow:auto;border-radius:9px;border:1px solid #34495e;background:#091522;font:12px/23px ui-monospace,Consolas,monospace;scrollbar-color:#49637c #0d1b2a}.line{display:flex;padding:0 10px;white-space:pre;min-width:max-content;cursor:pointer}.line .ln{color:#6e869b;min-width:48px;user-select:none}.line.active{background:#235447}.line:hover{background:#29415a}.foot{font-size:12px;color:#8eabc1;text-align:center;padding:0 20px 25px}@media(max-width:880px){main{grid-template-columns:1fr}.canvaswrap{height:375px}}@media(max-width:440px){.box{padding:13px}.canvaswrap{height:270px;min-height:260px}.scrub{gap:8px}}
+</style></head><body><header><div><div class="tag">Vector → motion</div><h1>Plotter Studio ↗</h1><p>SVG to pen-plotter G-code, with layer pauses and motion preview.</p></div><span class="tag">Local app</span></header><main><section>
+<div class="box"><div class="title"><span class="number">1</span> Load SVG</div><label class="filedrop" id="drop"><input id="file" type="file" accept=".svg,image/svg+xml"><span style="color:var(--green);font-size:30px">⇧</span><b id="filename">Choose or drop an SVG file</b><small>No file-size limit. Complex geometry is still capped.</small></label><div class="status" id="fileinfo">Ready for your artwork.</div></div>
+<div class="box"><div class="title"><span class="number">2</span> Plot layout</div><div class="row"><div class="field"><label for="width">Paper width · mm</label><input id="width" type="number" value="180" min="1" max="1000"></div><div class="field"><label for="height">Paper height · mm</label><input id="height" type="number" value="180" min="1" max="1000"></div><div class="field"><label for="margin">Margin · mm</label><input id="margin" type="number" value="10" min="0" max="200"></div><div class="field"><label for="spacing">Point spacing · mm</label><input id="spacing" type="number" value="0.8" min="0.05" max="10" step="0.1"></div><div class="field"><label for="feed">Draw feed · mm/min</label><input id="feed" type="number" value="1500" min="1"></div><div class="field"><label for="travel">Travel feed · mm/min</label><input id="travel" type="number" value="3000" min="1"></div></div><label class="check"><input id="flip" type="checkbox" checked> Flip SVG Y axis for plotter</label></div>
+<div class="box"><div class="title"><span class="number">3</span> Pen controls</div><div class="row"><div class="field"><label for="up">Pen up command</label><input id="up" type="text" value="M5"></div><div class="field"><label for="down">Pen down command</label><input id="down" type="text" value="M3 S1000"></div></div><p class="note">Every SVG layer plots separately. Before a tool-change <b>M0</b> pause, the pen lifts and returns to <b>work X0 Y0</b>. Verify pause support on your controller.</p><button id="generate" class="primary" type="button">Generate G-code →</button><div class="status" id="status" role="status">Waiting for SVG file.</div><div class="progress" id="progressbox" hidden role="group" aria-label="Conversion progress"><div class="barlabel"><span id="stage">Preparing</span><strong id="pct">0%</strong></div><div class="bartrack" role="progressbar" id="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="barfill" id="fill"></div></div></div></div></section>
+<section><div class="box"><div class="previewhead"><div class="title" style="margin:0"><span class="number">4</span> Toolpath preview</div><div class="legend"><span><i class="dot"></i>Pen down</span><span><i class="dot travel"></i>Travel</span></div></div><div class="canvaswrap"><canvas id="canvas" aria-label="Active toolpath drawing"></canvas></div><div class="scrub"><button type="button" id="play" disabled>▶ Play</button><input type="range" id="scrubber" min="0" max="1" value="0" disabled aria-label="Scrub through G-code"><span class="mono" id="position">0 / 0</span></div><div class="stats" id="stats"><span class="stat">Load an SVG to preview its plot.</span></div></div><div class="box"><div class="codehead"><div class="title" style="margin:0"><span class="number">5</span> G-code</div><button id="download" type="button" disabled>↓ Download .gcode</button></div><div class="codelist" id="code" tabindex="0" aria-label="G-code lines, click to jump" style="margin-top:13px"><div class="line muted">No G-code generated yet.</div></div><p class="note">Scrub the timeline, click any code line, or play through the job. Playback stops at tool-change pauses until you select Resume.</p></div></section></main><div class="foot">Verify pen controls, work origin and motion limits before sending G-code to a machine.</div>
 <script>
-(()=>{'use strict';const $=id=>document.getElementById(id);let svg='',result=null,idx=0,playing=false,frame=0,lastTick=0,filename='drawing';const canvas=$('canvas'),ctx=canvas.getContext('2d');const input=$('file'),slider=$('scrubber'),code=$('codeRows');
-function setStatus(text,error=false){$('status').textContent=text;$('status').className='status'+(error?' error':'')}
-async function load(f){if(!f)return;if(!/\.svg$/i.test(f.name)){setStatus('Please choose an .svg file.',true);return}if(f.size>2*1024*1024){setStatus('SVG must be 2 MB or smaller.',true);return}svg=await f.text();filename=f.name.replace(/\.svg$/i,'');$('fileLabel').textContent=f.name;$('fileInfo').textContent=(f.size/1024).toFixed(1)+' KB · Ready to convert';setStatus('SVG loaded. Generate to view the toolpath.');stop()}
-input.addEventListener('change',e=>load(e.target.files[0]));const drop=$('drop');for(const name of ['dragover','dragenter'])drop.addEventListener(name,e=>{e.preventDefault();drop.classList.add('drag')});for(const name of ['dragleave','drop'])drop.addEventListener(name,e=>{e.preventDefault();drop.classList.remove('drag')});drop.addEventListener('drop',e=>load(e.dataTransfer.files[0]));
-async function convert(){if(!svg){setStatus('Choose an SVG file first.',true);return}stop();setStatus('Converting SVG…');$('convert').disabled=true;const keys=['width','height','margin','step','feed','travel','up','down'];let data={svg,flip:$('flip').checked};for(let key of keys)data[key]=$(key).value;try{let res=await fetch('/convert',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let obj=await res.json();if(!res.ok)throw Error(obj.error||'Conversion failed');result=obj;idx=obj.lines.length-1;slider.max=Math.max(1,idx);slider.value=idx;slider.disabled=false;$('play').disabled=false;$('download').disabled=false;renderLines();renderStats();draw();updateProgress();setStatus('G-code ready. Review the path before plotting.')}catch(err){setStatus(err.message,true)}finally{$('convert').disabled=false}}
-$('convert').addEventListener('click',convert);
-function renderStats(){let s=result.stats;$('stats').replaceChildren();for(let [key,value] of [['Layers',s.layers],['Shapes',s.paths],['G1 segments',s.segments],['Extents',s.width+' × '+s.height+' mm'],['Commands',result.lines.length]]){let d=document.createElement('span');d.className='stat';let b=document.createElement('b');b.textContent=value;d.append(key+': ',b);$('stats').append(d)}}
-function renderLines(){code.replaceChildren();const frag=document.createDocumentFragment();result.lines.forEach((line,i)=>{let row=document.createElement('div');row.className='codeline';row.dataset.i=i;let n=document.createElement('span');n.className='ln';n.textContent=String(i+1).padStart(4,' ')+'  ';let t=document.createElement('span');t.textContent=line;row.append(n,t);frag.append(row)});code.append(frag)}
-function highlight(scroll=false){const old=code.querySelector('.active');if(old)old.classList.remove('active');const active=code.children[idx];if(active){active.classList.add('active');if(scroll)active.scrollIntoView({block:'nearest'})}}
-function updateProgress(scroll=false){slider.value=idx;$('progress').textContent=(idx+1)+' / '+result.lines.length+(result.pauses.includes(idx)?' · TOOL CHANGE':'');highlight(scroll);if(!playing&&result.pauses.includes(idx)){$('play').textContent='▶ Resume';$('status').textContent='Tool change: pen parked at work origin (0,0). Resume playback when ready.'}}
-code.addEventListener('click',e=>{if(!result)return;const line=e.target.closest('[data-i]');if(line){stop();idx=+line.dataset.i;slider.value=idx;draw();updateProgress()}});
-slider.addEventListener('input',()=>{if(!result)return;stop();idx=+slider.value;draw();updateProgress(true)});
-function stop(){playing=false;cancelAnimationFrame(frame);$('play').textContent='▶ Play'}
-$('play').addEventListener('click',()=>{if(!result)return;if(playing){stop();return}if(idx>=result.lines.length-1)idx=0;else if(result.pauses.includes(idx))idx++;playing=true;$('play').textContent='Ⅱ Pause';lastTick=0;function tick(t){if(!playing)return;if(!lastTick)lastTick=t;let elapsed=t-lastTick;if(elapsed>25){let target=Math.min(result.lines.length-1,idx+Math.max(1,Math.floor(elapsed/10)));let nextPause=result.pauses.find(p=>p>idx&&p<=target);idx=nextPause===undefined?target:nextPause;lastTick=t;draw();updateProgress(true);if(nextPause!==undefined){stop();$('play').textContent='▶ Resume';return}}if(idx<result.lines.length-1)frame=requestAnimationFrame(tick);else stop()}frame=requestAnimationFrame(tick)});
-$('download').addEventListener('click',()=>{if(!result)return;let a=document.createElement('a');let url=URL.createObjectURL(new Blob([result.gcode],{type:'text/plain'}));a.href=url;a.download=filename+'.gcode';a.click();setTimeout(()=>URL.revokeObjectURL(url),300)});
-function draw(){const dpr=window.devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);ctx.fillStyle='#0c1726';ctx.fillRect(0,0,w,h);if(!result){ctx.fillStyle='#8297ab';ctx.textAlign='center';ctx.font='14px system-ui';ctx.fillText('Your plot preview will appear here',w/2,h/2);return}const paperW=result.stats.paperWidth,paperH=result.stats.paperHeight,pad=23;let scale=Math.min((w-2*pad)/paperW,(h-2*pad)/paperH);let ox=(w-paperW*scale)/2,oy=(h-paperH*scale)/2;ctx.fillStyle='#f9fcfa';ctx.fillRect(ox,oy,paperW*scale,paperH*scale);ctx.strokeStyle='#40516c';ctx.lineWidth=1;ctx.strokeRect(ox,oy,paperW*scale,paperH*scale);const pos=p=>[ox+p[0]*scale,oy+(paperH-p[1])*scale];let last=null;for(let e of result.events){if(e.i>idx)break;let a=pos(e.a),b=pos(e.b);ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=e.draw?'#168c77':'#8ca6be';ctx.lineWidth=e.draw?1.65:1;ctx.setLineDash(e.draw?[]:[3,4]);ctx.stroke();last=b;}ctx.setLineDash([]);if(result.pauses.includes(idx)){ctx.fillStyle='rgba(15,37,46,.91)';ctx.fillRect(ox+8,oy+8,Math.min(paperW*scale-16,215),44);ctx.fillStyle='#78ddc0';ctx.font='bold 13px system-ui';ctx.textAlign='left';ctx.fillText('PARKED · TOOL CHANGE',ox+17,oy+35)}if(last){ctx.beginPath();ctx.arc(last[0],last[1],4,0,Math.PI*2);ctx.fillStyle='#f87171';ctx.fill();ctx.lineWidth=1.5;ctx.strokeStyle='#fff';ctx.stroke()}ctx.fillStyle='#7b93ac';ctx.font='11px monospace';ctx.textAlign='left';ctx.fillText('0,0',4,h-5)}
-window.addEventListener('resize',draw);if(window.ResizeObserver)new ResizeObserver(draw).observe(canvas.parentElement);draw();})();
+(()=>{'use strict';const $=id=>document.getElementById(id);const cv=$('canvas'),ctx=cv.getContext('2d');let svg='',name='drawing',job=null,at=0,running=false,raf=0,lastTime=0;const slider=$('scrubber');
+function progress(value,label){value=Math.max(0,Math.min(100,Number(value)||0));$('progressbox').hidden=false;$('fill').style.width=value+'%';$('pct').textContent=Math.round(value)+'%';$('stage').textContent=label;$('meter').setAttribute('aria-valuenow',String(Math.round(value)))}
+function state(msg,error=false){$('status').textContent=msg;$('status').className='status'+(error?' error':'')}
+function stop(){running=false;cancelAnimationFrame(raf);$('play').textContent='▶ Play'}
+function load(f){if(!f)return;if(!/\.svg$/i.test(f.name)){state('Select an .svg file.',true);return}stop();svg='';job=null;$('play').disabled=true;$('download').disabled=true;slider.disabled=true;name=f.name.replace(/\.svg$/i,'');$('filename').textContent=f.name;$('fileinfo').textContent='Reading '+(f.size/1024/1024).toFixed(2)+' MB';progress(0,'Reading SVG file');const reader=new FileReader();reader.onprogress=e=>{if(e.lengthComputable)progress(Math.floor(e.loaded/e.total*9),'Reading SVG file')};reader.onload=()=>{svg=String(reader.result||'');progress(10,'SVG loaded');state('File loaded. Click Generate G-code.');$('fileinfo').textContent=f.name+' · '+(f.size/1024/1024).toFixed(2)+' MB'};reader.onerror=()=>{state('Unable to read SVG file.',true);$('progressbox').hidden=true};reader.readAsText(f)}
+$('file').addEventListener('change',e=>load(e.target.files[0]));const drop=$('drop');['dragover','dragenter'].forEach(k=>drop.addEventListener(k,e=>{e.preventDefault();drop.classList.add('drag')}));['dragleave','drop'].forEach(k=>drop.addEventListener(k,e=>{e.preventDefault();drop.classList.remove('drag')}));drop.addEventListener('drop',e=>load(e.dataTransfer.files[0]));
+async function generate(){if(!svg){state('Choose an SVG drawing first.',true);return}stop();$('generate').disabled=true;$('download').disabled=true;$('play').disabled=true;slider.disabled=true;state('Converting SVG…');progress(10,'Sending artwork to converter');const data={svg,flip:$('flip').checked};for(let k of ['width','height','margin','spacing','feed','travel','up','down'])data[k]=$(k).value;try{const response=await fetch('/convert',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});if(!response.ok)throw Error('Conversion request failed ('+response.status+').');if(!response.body)throw Error('Browser does not support streaming progress.');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',finished=false;while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let pos;while((pos=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,pos);buffer=buffer.slice(pos+1);if(!line)continue;let msg=JSON.parse(line);if(msg.type==='progress')progress(msg.percent,msg.message);else if(msg.type==='done'){job=msg.result;finished=true}else if(msg.type==='error')throw Error(msg.message||'Conversion failed')}}if(!finished)throw Error('Conversion ended unexpectedly.');progress(100,'Complete');at=job.lines.length-1;slider.max=String(at);slider.value=String(at);slider.disabled=false;$('play').disabled=false;$('download').disabled=false;showStats();showCode();draw();update();state('Ready. '+job.stats.layers+' layer(s), '+job.lines.length+' G-code lines.')}catch(err){progress(0,'Conversion stopped');state(err.message,true)}finally{$('generate').disabled=false}}
+$('generate').addEventListener('click',generate);
+function showStats(){let s=job.stats,e=[['Layers',s.layers],['Paths',s.shapes],['Draw moves',s.moves],['Plot extents',s.drawingWidth+' × '+s.drawingHeight+' mm']];$('stats').replaceChildren();for(let [label,val] of e){let d=document.createElement('span'),b=document.createElement('strong');d.className='stat';b.textContent=val;d.append(label+': ',b);$('stats').append(d)}}
+function showCode(){let box=$('code'),frag=document.createDocumentFragment();box.replaceChildren();job.lines.forEach((text,i)=>{let row=document.createElement('div'),n=document.createElement('span'),v=document.createElement('span');row.className='line';row.dataset.i=i;n.className='ln';n.textContent=String(i+1).padStart(4,' ')+'  ';v.textContent=text;row.append(n,v);frag.append(row)});box.append(frag)}
+function update(scroll=false){slider.value=String(at);$('position').textContent=(at+1)+' / '+job.lines.length+(job.pauses.includes(at)?' · PAUSED':'');const lines=$('code');let active=lines.querySelector('.active');if(active)active.classList.remove('active');let selected=lines.children[at];if(selected){selected.classList.add('active');if(scroll)selected.scrollIntoView({block:'nearest'})}if(!running&&job.pauses.includes(at))$('play').textContent='▶ Resume'}
+$('code').addEventListener('click',e=>{if(!job)return;let row=e.target.closest('[data-i]');if(!row)return;stop();at=Number(row.dataset.i);draw();update()});slider.addEventListener('input',()=>{if(!job)return;stop();at=Number(slider.value);draw();update(true)});
+$('play').addEventListener('click',()=>{if(!job)return;if(running){stop();return}if(at>=job.lines.length-1)at=0;else if(job.pauses.includes(at))at++;running=true;lastTime=0;$('play').textContent='Ⅱ Pause';function tick(time){if(!running)return;if(!lastTime)lastTime=time;if(time-lastTime>28){let target=Math.min(job.lines.length-1,at+Math.max(1,Math.floor((time-lastTime)/9)));let pause=job.pauses.find(i=>i>at&&i<=target);at=pause===undefined?target:pause;draw();update(true);lastTime=time;if(pause!==undefined){stop();$('play').textContent='▶ Resume';return}}if(at>=job.lines.length-1)stop();else raf=requestAnimationFrame(tick)}raf=requestAnimationFrame(tick)});
+$('download').addEventListener('click',()=>{if(!job)return;let url=URL.createObjectURL(new Blob([job.gcode],{type:'text/plain'})),a=document.createElement('a');a.href=url;a.download=name+'.gcode';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
+function draw(){const w=cv.clientWidth,h=cv.clientHeight;if(!w||!h)return;const dpr=window.devicePixelRatio||1;cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);ctx.fillStyle='#0b1826';ctx.fillRect(0,0,w,h);if(!job){ctx.font='14px system-ui';ctx.fillStyle='#8da9c1';ctx.textAlign='center';ctx.fillText('Plot preview will appear here',w/2,h/2);return}let pw=job.stats.width,ph=job.stats.height,scale=Math.min((w-42)/pw,(h-42)/ph),ox=(w-pw*scale)/2,oy=(h-ph*scale)/2;ctx.fillStyle='#fcfffc';ctx.fillRect(ox,oy,pw*scale,ph*scale);ctx.strokeStyle='#416078';ctx.strokeRect(ox,oy,pw*scale,ph*scale);let toCanvas=p=>[ox+p[0]*scale,oy+(ph-p[1])*scale],last=null;for(let item of job.events){if(item.i>at)break;let a=toCanvas(item.a),b=toCanvas(item.b);ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=item.draw?'#148f79':'#95b1c8';ctx.lineWidth=item.draw?1.7:1;ctx.setLineDash(item.draw?[]:[3,4]);ctx.stroke();last=b}ctx.setLineDash([]);if(last){ctx.beginPath();ctx.arc(last[0],last[1],4.5,0,Math.PI*2);ctx.fillStyle='#ef7777';ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.stroke()}if(job.pauses.includes(at)){ctx.fillStyle='rgba(15,44,49,.94)';ctx.fillRect(ox+10,oy+10,218,42);ctx.fillStyle='#7cdec0';ctx.font='bold 13px system-ui';ctx.textAlign='left';ctx.fillText('PARKED · CHANGE PEN',ox+20,oy+36)}ctx.font='11px monospace';ctx.textAlign='left';ctx.fillStyle='#8aabc1';ctx.fillText('X0 Y0',5,h-5)}
+window.addEventListener('resize',draw);if(window.ResizeObserver)new ResizeObserver(draw).observe(cv.parentElement);draw();})();
 </script></body></html>'''
 
 
@@ -291,44 +262,56 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print('%s - %s' % (self.address_string(), fmt % args))
 
-    def respond(self, code, value, content_type):
-        data = value.encode('utf-8')
-        self.send_response(code)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.end_headers()
-        self.wfile.write(data)
-
     def do_GET(self):
-        if urlparse(self.path).path == '/':
-            self.respond(200, HTML, 'text/html; charset=utf-8')
-        else:
-            self.respond(404, 'Not found', 'text/plain; charset=utf-8')
+        if self.path != '/':
+            self.send_error(404)
+            return
+        body = HTML.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
-        if urlparse(self.path).path != '/convert':
-            return self.respond(404, 'Not found', 'text/plain; charset=utf-8')
+        if self.path != '/convert':
+            self.send_error(404)
+            return
+        # No SVG byte limit. Local-only service, with a separate geometry limit.
         try:
-            size = int(self.headers.get('Content-Length', '0'))
-            if size <= 0 or size > MAX_BYTES * 2:
-                raise ValueError('Request must be smaller than 4 MB.')
-            data = json.loads(self.rfile.read(size))
-            output = generate(data)
-            self.respond(200, json.dumps(output), 'application/json; charset=utf-8')
-        except (ValueError, TypeError, KeyError) as exc:
-            self.respond(400, json.dumps({'error': str(exc)}), 'application/json; charset=utf-8')
+            n = int(self.headers.get('Content-Length', '0'))
+            if n < 1:
+                raise ValueError('Request has no SVG data.')
+            request = json.loads(self.rfile.read(n))
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_error(400, str(exc))
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        def write(message):
+            self.wfile.write((json.dumps(message, separators=(',', ':')) + '\n').encode('utf-8'))
+            self.wfile.flush()
+        def progress(pct, label):
+            write({'type': 'progress', 'percent': round(pct, 1), 'message': label})
+        try:
+            result = convert(request, progress)
+            write({'type': 'done', 'result': result})
         except Exception as exc:
-            self.respond(500, json.dumps({'error': 'Unable to convert this SVG: ' + str(exc)[:100]}), 'application/json; charset=utf-8')
+            write({'type': 'error', 'message': str(exc)[:400]})
 
 
 if __name__ == '__main__':
-    print(f'Plotter Studio running at http://{HOST}:{PORT}')
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f'Plotter Studio: http://{HOST}:{PORT}')
     print('Press Ctrl+C to stop.')
+    Timer(0.6, lambda: webbrowser.open(f'http://{HOST}:{PORT}')).start()
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
-        Timer(0.65, lambda: webbrowser.open(f'http://{HOST}:{PORT}')).start()
         server.serve_forever()
     except KeyboardInterrupt:
-        print('\nStopped.')
+        print('\nShutting down')
+    finally:
+        server.server_close()
